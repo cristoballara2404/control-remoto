@@ -86,11 +86,22 @@ def already_running(wait_seconds: float = 0) -> bool:
         time.sleep(0.3)
 
 
+def monitors_text() -> str:
+    """Texto para la ventana: cuántos monitores ve el PC (sirve para comprobar el cambio de pantalla)."""
+    if not hasattr(core, "get_monitors"):
+        return "core.py antiguo: falta actualizarlo"
+    try:
+        n = len(core.get_monitors())
+    except Exception:
+        return "monitores: ?"
+    return f"{n} monitor" + ("es" if n != 1 else "")
+
+
 # ---------- Interfaz ----------
 class App(ctk.CTk):
     def __init__(self, start_hidden: bool = False):
         super().__init__()
-        self.title("Control Remoto")
+        self.title(f"Control Remoto · core {getattr(core, 'VERSION', 'antiguo')}")
         self.geometry("600x820")
         self.minsize(560, 640)
 
@@ -213,7 +224,7 @@ class App(ctk.CTk):
             self.lbl_status.configure(text="● Listo para conectar", text_color=GREEN)
         else:
             self.lbl_status.configure(text="● Iniciando...", text_color=GRAY)
-        self.lbl_addr.configure(text=f"{socket.gethostname()}  ·  {self.ctrl.ip}:{core.PORT}")
+        self.lbl_addr.configure(text=f"{socket.gethostname()}  ·  {self.ctrl.ip}:{core.PORT}  ·  {monitors_text()}")
 
         if sessions:
             def where(s):

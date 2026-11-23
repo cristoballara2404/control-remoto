@@ -38,6 +38,7 @@ from zeroconf import IPVersion, ServiceInfo
 from zeroconf.asyncio import AsyncZeroconf
 
 APP_NAME = "ControlRemoto"
+VERSION = "1.2.0"  # sube al cambiar el servidor; se ve en el título de la ventana del PC
 PORT = 8765
 SERVICE_TYPE = "_ctrlremoto._tcp.local."
 
@@ -440,11 +441,78 @@ def _sct():
     return _local.sct
 
 
-def grab_frame(width: int, quality: int) -> tuple[bytes, float, dict]:
-    """Captura el monitor principal. Devuelve (JPEG etiquetado, ms, posición del cursor)."""
+def get_monitors() -> list[dict]:
+    """Monitores físicos. mss.monitors[0] es el escritorio virtual completo y se omite."""
+    with mss.mss() as sct:
+        return [dict(m) for m in sct.monitors[1:]]
+
+
+def refresh_monitor_state(state: dict, index: int | None = None) -> None:
+    """Calcula el monitor elegido de una sesión y su rectángulo (para limitar el cursor a esa pantalla)."""
+    try:
+        mons = get_monitors()
+        if not mons:
+            raise RuntimeError("sin monitores")
+    except Exception:
+        state.update(count=1, rect=None, sizes=[])
+        return
+    idx = max(1, min(len(mons), state["monitor"] if index is None else index))
+    m = mons[idx - 1]
+    state.update(monitor=idx, count=len(mons), rect=(m["left"], m["top"], m["width"], m["height"]),
+                 sizes=[(x["width"], x["height"]) for x in mons])
+
+
+def cursor_pos() -> tuple[int, int]:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        pt = wintypes.POINT()
+        ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+        return pt.x, pt.y
+    x, y = pyautogui.position()
+    return x, y
+
+
+def set_cursor(x: int, y: int) -> None:
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.windll.user32.SetCursorPos(int(x), int(y))
+    else:
+        pyautogui.moveTo(int(x), int(y))
+
+
+def move_cursor(dx: int, dy: int, rect) -> None:
+    """Mueve el cursor sin salir del monitor elegido. (pyautogui solo conoce el monitor principal.)"""
+    if rect is None:
+        pyautogui.moveRel(dx, dy)
+        return
+    left, top, w, h = rect
+    x, y = cursor_pos()
+    set_cursor(max(left, min(left + w - 1, x + dx)), max(top, min(top + h - 1, y + dy)))
+
+
+async def send_monitors(websocket, state: dict) -> None:
+    await websocket.send(json.dumps({
+        "type": "monitors", "count": state["count"], "current": state["monitor"],
+        "sizes": [{"w": w, "h": h} for w, h in state["sizes"]],
+    }))
+
+
+async def select_monitor(websocket, state: dict, index: int) -> None:
+    refresh_monitor_state(state, index)
+    if state["rect"]:
+        left, top, w, h = state["rect"]
+        cx, cy = cursor_pos()
+        if not (left <= cx < left + w and top <= cy < top + h):  # el cursor quedó en otra pantalla: traerlo
+            set_cursor(left + w // 2, top + h // 2)
+    await send_monitors(websocket, state)
+
+
+def grab_frame(width: int, quality: int, monitor_index: int = 1) -> tuple[bytes, float, dict]:
+    """Captura el monitor elegido. Devuelve (JPEG etiquetado, ms, posición del cursor)."""
     t0 = time.perf_counter()
     sct = _sct()
-    monitor = sct.monitors[1]
+    monitor = sct.monitors[monitor_index] if 1 <= monitor_index < len(sct.monitors) else sct.monitors[1]
     shot = sct.grab(monitor)
     cx, cy = pyautogui.position()  # mss no dibuja el cursor: lo enviamos aparte
     img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
@@ -476,7 +544,7 @@ async def stream_frames(websocket, state: dict) -> None:
             width, quality, preset_fps = PRESETS[state["preset"]]
             fps = state["fps"] or preset_fps
             start = time.perf_counter()
-            frame, ms, cursor = await loop.run_in_executor(CAPTURE_POOL, grab_frame, width, quality)
+            frame, ms, cursor = await loop.run_in_executor(CAPTURE_POOL, grab_frame, width, quality, state["monitor"])
             await websocket.send(json.dumps({"type": "cursor", **cursor}))
             await websocket.send(frame)
 
@@ -634,7 +702,7 @@ def handle_command(msg: dict, state: dict) -> None:
     if kind in INPUT_KINDS and SETTINGS["view_only"]:
         return  # modo "solo ver"
     if kind == "move":
-        pyautogui.moveRel(int(msg["dx"]), int(msg["dy"]))
+        move_cursor(int(msg["dx"]), int(msg["dy"]), state.get("rect"))
     elif kind == "click":
         clicks = max(1, min(3, int(msg.get("clicks", 1))))
         pyautogui.click(button=msg.get("button", "left"), clicks=clicks)
@@ -699,17 +767,26 @@ async def handler(websocket, client_ip: str | None = None, via_relay: bool = Fal
         await websocket.close()
         return
 
-    state = {"streaming": False, "preset": DEFAULT_PRESET, "fps": 0, "dragging": False, "audio": None}
+    state = {"streaming": False, "preset": DEFAULT_PRESET, "fps": 0, "dragging": False, "audio": None,
+             "monitor": 1, "count": 1, "rect": None, "sizes": []}
+    refresh_monitor_state(state, 1)
     streamer = asyncio.create_task(stream_frames(websocket, state))
     try:
+        await send_monitors(websocket, state)
         async for raw in websocket:
             if isinstance(raw, bytes):
                 continue
             try:
                 msg = json.loads(raw)
-                if msg.get("type") == "audio":
+                mtype = msg.get("type")
+                if mtype == "audio":
                     await set_audio(websocket, state, bool(msg.get("on")), msg.get("preset"))
+                elif mtype == "monitor":
+                    await select_monitor(websocket, state, int(msg.get("index", 1)))
                 else:
+                    if mtype == "stream" and msg.get("on"):  # los monitores pudieron cambiar (enchufar/desenchufar)
+                        refresh_monitor_state(state)
+                        await send_monitors(websocket, state)
                     handle_command(msg, state)
             except Exception as e:
                 emit("log", message=f"Comando inválido: {e}")
