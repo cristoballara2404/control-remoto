@@ -22,8 +22,8 @@
 [Setup]
 AppId={{B7C3C6A2-5E0E-4C57-9B0E-7A1D9E6F4C21}
 AppName=Control Remoto
-AppVersion=1.0.0
-AppPublisher=SopitaD
+AppVersion=1.2.0
+AppPublisher=Cristobal Lara
 DefaultDirName={autopf}\ControlRemoto
 DefaultGroupName=Control Remoto
 DisableProgramGroupPage=yes
